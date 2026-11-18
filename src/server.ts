@@ -241,6 +241,40 @@ async function bybitHeaders(env: Env, method: "GET" | "POST", path: string, quer
   };
 }
 
+// ── Математика индикаторов (детерминированная, не LLM) ──
+function calcEMA(closes: number[], period: number): number {
+  if (closes.length < period) return closes[closes.length - 1] ?? 0;
+  const k = 2 / (period + 1);
+  let ema = closes.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  for (let i = period; i < closes.length; i++) {
+    ema = closes[i] * k + ema * (1 - k);
+  }
+  return ema;
+}
+
+function calcRSI(closes: number[], period: number): number {
+  if (closes.length < period + 1) return 50;
+  let avgGain = 0, avgLoss = 0;
+  for (let i = 1; i <= period; i++) {
+    const ch = closes[i] - closes[i - 1];
+    if (ch > 0) avgGain += ch; else avgLoss += -ch;
+  }
+  avgGain /= period;
+  avgLoss /= period;
+  for (let i = period + 1; i < closes.length; i++) {
+    const ch = closes[i] - closes[i - 1];
+    const gain = ch > 0 ? ch : 0;
+    const loss = ch < 0 ? -ch : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+  }
+  if (avgLoss === 0) return 100;
+  const rs = avgGain / avgLoss;
+  return 100 - 100 / (1 + rs);
+}
+
+function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
+
 export class ChatAgent extends AIChatAgent<Env> {
   progress(step: string, message: string, status: "start" | "done" | "error" = "start") {
     const payload = JSON.stringify({ type: "progress", step, message, status, ts: Date.now() });
@@ -552,6 +586,41 @@ Agent workflow:
           },
         }),
 
+        // ── Worker 6.45: архив уроков сессии (self-improvement) ──
+        saveLesson: tool({
+          description: "Archive lessons learned from the current session into KV. Call when user says 'архивируй сессию' or at the end of a trading session. Analyze what happened and write concise lessons.",
+          inputSchema: z.object({
+            title: z.string().describe("Short session title, e.g. 'scalping-test-1'"),
+            whatWorked: z.array(z.string()).describe("What worked well"),
+            whatFailed: z.array(z.string()).describe("What failed and why (include error codes)"),
+            conclusions: z.array(z.string()).describe("Actionable rules for future sessions"),
+          }),
+          execute: async ({ title, whatWorked, whatFailed, conclusions }) => {
+            const date = new Date().toISOString().slice(0, 10);
+            const name = `lesson-${date}-${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 30)}`;
+            const md = [
+              "---",
+              `name: ${name}`,
+              `description: Уроки сессии «${title}» от ${date}`,
+              "type: lesson",
+              "---",
+              `# Уроки сессии: ${title} (${date})`,
+              "",
+              "## ✅ Что сработало",
+              ...whatWorked.map((w) => `- ${w}`),
+              "",
+              "## ❌ Что не сработало",
+              ...whatFailed.map((w) => `- ${w}`),
+              "",
+              "## 🎯 Выводы на будущее",
+              ...conclusions.map((c) => `- ${c}`),
+            ].join("\n");
+            await env.SKILLS.put(name, md);
+            this.progress("lessons", `Архивирован урок: ${name} (${md.length} символов)`, "done");
+            return { success: true, name, size: md.length };
+          },
+        }),
+
         // ── Worker 6.5: база знаний (скиллы в KV) ──
         listSkills: tool({
           description: "List available knowledge skills with descriptions from frontmatter. Call before complex tasks to see what knowledge exists.",
@@ -734,8 +803,226 @@ Agent workflow:
             return { success: true, orderId: json.result?.orderId, symbol, side, executed: side === "Buy" ? `${amountUSDT} USDT` : `${qtyBase} ${symbol}` };
           },
         }),
+        // ── Worker 10: свечи (публичный endpoint, без подписи) ──
+        getKlines: tool({
+          description: "Get kline (candlestick) data from Bybit. Returns newest-first array of [start, open, high, low, close, volume, turnover, confirm].",
+          inputSchema: z.object({
+            symbol: z.string(),
+            interval: z.string().describe("1,3,5,15,30,60,120,240,360,720,D,W,M"),
+            limit: z.number().int().min(1).max(200).default(30),
+          }),
+          execute: async ({ symbol, interval, limit }) => {
+            const res = await fetch(`${BYBIT_BASE}/v5/market/kline?category=spot&symbol=${symbol}&interval=${interval}&limit=${limit}`);
+            const json = (await res.json()) as { result?: { list?: string[][] } };
+            const list = json.result?.list ?? [];
+            return { symbol, interval, count: list.length, rows: list };
+          },
+        }),
+
+        // ── Worker 11: индикаторы (чистая математика) ──
+        calculateIndicators: tool({
+          description: "Calculate EMA9, EMA21, RSI14 from an array of close prices (oldest-first). Returns numbers, not text.",
+          inputSchema: z.object({
+            closes: z.array(z.number()).describe("Close prices oldest-first, at least 22 values"),
+          }),
+          execute: async ({ closes }) => {
+            return {
+              ema9: calcEMA(closes, 9),
+              ema21: calcEMA(closes, 21),
+              rsi14: calcRSI(closes, 14),
+              lastClose: closes[closes.length - 1],
+            };
+          },
+        }),
+
+        // ── Worker 12: текущая позиция (приватный) ──
+        getBybitPosition: tool({
+          description: "Get open positions on Bybit demo account.",
+          inputSchema: z.object({ symbol: z.string().optional() }),
+          execute: async ({ symbol }) => {
+            this.progress("bybit", "Подписываю запрос позиций…", "start");
+            const path = "/v5/position/list";
+            const query = "category=spot" + (symbol ? `&symbol=${symbol}` : "");
+            const headers = await bybitHeaders(env, "GET", path, query);
+            const res = await fetch(BYBIT_BASE + path + "?" + query, { headers });
+            const json = (await res.json()) as { retCode: number; result?: { list?: Array<any> } };
+            if (json.retCode !== 0) return { error: "position fetch failed", retCode: json.retCode };
+            const positions = (json.result?.list ?? [])
+              .filter((p: any) => parseFloat(p.size ?? "0") > 0)
+              .map((p: any) => ({
+                symbol: p.symbol,
+                side: p.side,
+                size: p.size,
+                avgPrice: p.avgPrice,
+                unrealizedPnl: p.unrealizedPnl,
+              }));
+            this.progress("bybit", `Позиций: ${positions.length}`, "done");
+            return { positions };
+          },
+        }),
+
+        // ── Worker 13: Limit ордер с TP/SL ──
+        placeBybitLimitOrder: tool({
+          description: "Place a SPOT Limit order on Bybit DEMO. NOTE: TP/SL not supported for Spot — agent must track price and close manually.",
+          inputSchema: z.object({
+            symbol: z.string(),
+            side: z.enum(["Buy", "Sell"]),
+            qty: z.string().describe("Base coin quantity (e.g. '0.0015')"),
+            price: z.string().describe("Limit price in USDT"),
+            confirm: z.boolean(),
+          }),
+          execute: async ({ symbol, side, qty, price, confirm }) => {
+            if (!confirm) {
+              return { success: false, error: "NOT CONFIRMED" };
+            }
+            this.progress("bybit", `Подписываю Limit ${side} ${qty} @ ${price}…`, "start");
+            const path = "/v5/order/create";
+            const body = {
+              category: "spot", symbol, side, orderType: "Limit", qty, price,
+              timeInForce: "GTC",
+            };
+            const bodyStr = JSON.stringify(body);
+            const headers = await bybitHeaders(env, "POST", path, bodyStr);
+            const res = await fetch(BYBIT_BASE + path, {
+              method: "POST",
+              headers: { ...headers, "Content-Type": "application/json" },
+              body: bodyStr,
+            });
+            const json = (await res.json()) as { retCode: number; retMsg: string; result?: { orderId?: string } };
+            if (json.retCode !== 0) {
+              this.progress("bybit", `Limit отклонён: ${json.retMsg}`, "error");
+              return { success: false, error: json.retMsg, retCode: json.retCode };
+            }
+            this.progress("bybit", `Limit размещён: ${json.result?.orderId} @ ${price}`, "done");
+            return { success: true, orderId: json.result?.orderId, symbol, side, qty, price };
+          },
+        }),
+
+        // ── Worker 13.5: пауза между шагами ──
+        waitSeconds: tool({
+          description: "Wait N seconds between scalping steps (max 30s).",
+          inputSchema: z.object({ seconds: z.number().int().min(1).max(30) }),
+          execute: async ({ seconds }) => {
+            await sleep(seconds * 1000);
+            return { waited: seconds };
+          },
+        }),
+
+        // ── Worker 14: отмена всех ордеров по символу ──
+        cancelAllBybitOrders: tool({
+          description: "Cancel all open orders for a symbol on Bybit DEMO.",
+          inputSchema: z.object({ symbol: z.string(), confirm: z.boolean() }),
+          execute: async ({ symbol, confirm }) => {
+            if (!confirm) return { success: false, error: "NOT CONFIRMED" };
+            this.progress("bybit", `Отменяю все ордера ${symbol}…`, "start");
+            const path = "/v5/order/cancel-all";
+            const bodyStr = JSON.stringify({ category: "spot", symbol });
+            const headers = await bybitHeaders(env, "POST", path, bodyStr);
+            const res = await fetch(BYBIT_BASE + path, {
+              method: "POST",
+              headers: { ...headers, "Content-Type": "application/json" },
+              body: bodyStr,
+            });
+            const json = (await res.json()) as { retCode: number; result?: { list?: any[] } };
+            const cancelled = json.result?.list?.length ?? 0;
+            this.progress("bybit", `Отменено ордеров: ${cancelled}`, "done");
+            return { success: json.retCode === 0, cancelled, retCode: json.retCode };
+          },
+        }),
+
+        // ── Worker 15: история ордеров (для PnL-отчёта) ──
+        getBybitOrderHistory: tool({
+          description: "Get recent order history for a symbol on Bybit DEMO.",
+          inputSchema: z.object({ symbol: z.string(), limit: z.number().int().default(20) }),
+          execute: async ({ symbol, limit }) => {
+            const path = "/v5/order/history";
+            const query = `category=spot&symbol=${symbol}&limit=${limit}`;
+            const headers = await bybitHeaders(env, "GET", path, query);
+            const res = await fetch(BYBIT_BASE + path + "?" + query, { headers });
+            const json = (await res.json()) as { retCode: number; result?: { list?: any[] } };
+            const orders = (json.result?.list ?? []).map((o: any) => ({
+              orderId: o.orderId,
+              side: o.side,
+              orderType: o.orderType,
+              price: o.price,
+              qty: o.qty,
+              avgPrice: o.avgPrice,
+              orderStatus: o.orderStatus,
+              createdTime: o.createdTime,
+            }));
+            return { orders };
+          },
+        }),
+
+        // ── Worker 16: главный скальпер — один шаг стратегии ──
+        scalpStep: tool({
+          description: "Execute ONE step of the scalping strategy. Call repeatedly in a loop for a full session. Algorithm is hardcoded and deterministic.",
+          inputSchema: z.object({
+            symbol: z.string().default("BTCUSDT"),
+            stepNum: z.number().int().describe("Current step number (1..N)"),
+            totalSteps: z.number().int(),
+          }),
+          execute: async ({ symbol, stepNum, totalSteps }) => {
+            this.progress("scalp", `[${stepNum}/${totalSteps}] Анализирую ${symbol}…`, "start");
+
+            // 1. Свечи (30 шт × 5 минут)
+            await sleep(100);
+            const kRes = await fetch(`${BYBIT_BASE}/v5/market/kline?category=spot&symbol=${symbol}&interval=5&limit=30`);
+            const kJson = (await kRes.json()) as { result?: { list?: string[][] } };
+            const rows = kJson.result?.list ?? [];
+            if (rows.length < 22) {
+              return { step: stepNum, action: "SKIP", reason: "not enough klines" };
+            }
+            // rows: newest-first; reverse → oldest-first
+            const closes = rows.slice().reverse().map((r) => parseFloat(r[4])).filter((v) => !isNaN(v));
+
+            // 2. Индикаторы
+            const ema9 = calcEMA(closes, 9);
+            const ema21 = calcEMA(closes, 21);
+            const rsi14 = calcRSI(closes, 14);
+            const lastClose = closes[closes.length - 1];
+
+            // 3. Позиция
+            await sleep(300);
+            const posPath = "/v5/position/list";
+            const posQuery = `category=spot&symbol=${symbol}`;
+            const posHeaders = await bybitHeaders(env, "GET", posPath, posQuery);
+            const posRes = await fetch(BYBIT_BASE + posPath + "?" + posQuery, { headers: posHeaders });
+            const posJson = (await posRes.json()) as { result?: { list?: any[] } };
+            const pos = (posJson.result?.list ?? []).find((p: any) => p.symbol === symbol);
+            const posSize = parseFloat(pos?.size ?? "0");
+            const hasPosition = posSize > 0;
+
+            // 4. Решение (детерминированное)
+            let action = "SKIP";
+            let reason = "";
+            const emaLong = ema9 > ema21;
+            const rsiHot = rsi14 > 70;
+            const rsiCold = rsi14 < 30;
+
+            if (!hasPosition && emaLong && !rsiHot) {
+              action = "BUY";
+              reason = `EMA9>${`EMA21`} and RSI<70`;
+            } else if (hasPosition && (!emaLong || rsiHot)) {
+              action = "SELL";
+              reason = !emaLong ? "EMA crossover down" : "RSI>70";
+            } else {
+              reason = hasPosition ? "holding, no exit signal" : "no entry signal";
+            }
+
+            this.progress("scalp", `[${stepNum}] EMA9=${ema9.toFixed(1)} EMA21=${ema21.toFixed(1)} RSI=${rsi14.toFixed(1)} pos=${posSize} → ${action}`, "done");
+
+            return {
+              step: stepNum,
+              symbol,
+              lastClose, ema9: +ema9.toFixed(2), ema21: +ema21.toFixed(2), rsi: +rsi14.toFixed(2),
+              hasPosition, posSize,
+              action, reason,
+            };
+          },
+        }),
       },
-      stopWhen: stepCountIs(10),
+      stopWhen: stepCountIs(40),
     });
 
     return result.toUIMessageStreamResponse();
