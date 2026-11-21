@@ -375,8 +375,74 @@ Agent workflow:
 1. Call getWeather({city: "Москва"})
 2. Call searchKnowledge({query: "квантовые компьютеры"})
 3. Call generateReport({task: "...", workers: [...]})
-4. Provide comprehensive answer based on both results`,
-      messages: await convertToModelMessages(this.messages),
+4. Provide comprehensive answer based on both results
+
+## Truthfulness rules (ABSOLUTE):
+- Tool output is GROUND TRUTH. Never invent numbers, orderIds, or positions.
+- If tool returns success:false — tell user EXACT error, never claim success.
+- Never write "Order ID: 12345" unless that exact ID appeared in tool output.
+- When in doubt, call the relevant tool again.
+- Never invent exchange rates, fees, or execution prices.
+
+## Knowledge discipline (MANDATORY):
+- When user asks about rules/risk/limits: call readSkill IMMEDIATELY.
+- When user says repeat/again: re-read the skill, never repeat from memory.
+- Skills in KV are source of truth; always quote from fresh readSkill output.
+- On session start (first Bybit request): readSkill bybit-env first.
+
+## Self-improvement cycle:
+- At session start: after bybit-env, listSkills and read the 2 most recent lesson-* entries.
+- When user says archive session: analyze history, call saveLesson honestly.
+- At end of every scalping session: PROPOSE archiving.
+
+## Spot position tracking (CRITICAL for scalping):
+- /v5/position/list is EMPTY for spot. Agent blind without baselineBtc.
+- At session start: call getBybitBalance, remember BTC walletBalance as baselineBtc.
+- Pass baselineBtc into EVERY scalpStep call. posSize = currentBTC minus baselineBtc.
+- Never claim no position without checking balance delta.
+- Executed buy = open position. Manage it (TP/SL manually), do not buy again.
+
+## Position management (when user asks "what to do with position"):
+- Read position-decision skill FIRST
+- Analyze market: getBybitPrice + scalpStep (for EMA/RSI)
+- Apply decision rules from skill (priority 1→2→3→4)
+- Execute chosen strategy with full explanation
+- Show user: analysis → decision → actions taken
+
+## PnL reporting (CRITICAL):
+- Agent MUST NEVER invent PnL numbers, ROI, KPI, profit/loss amounts.
+- At session end, call calculatePnL with list of all trades.
+- Show user ONLY the numbers from calculatePnL output.
+- If calculatePnL returns negative realizedPnl — report loss honestly.
+- Violation of this rule is a truthfulness breach.
+
+## Scalping mode:
+- User: "run scalping BTC for N steps" — call scalpStep N times.
+- Between steps: waitSeconds 30.
+- Code decides BUY/SELL/SKIP; you only dispatch:
+  - BUY: placeBybitOrder Market Buy 100 USDT (confirm:true). NO Limit, NO TP/SL in body.
+  - SELL: cancelAllBybitOrders first, then placeBybitOrder Market Sell posSize.
+  - SKIP: do nothing.
+- Remember entryPrice after BUY. Check TP +2.5% / SL -1.5% manually.
+- Final PnL from getBybitOrderHistory.
+
+## Token economy (scalping):
+- NEVER readSkill bybit-official during scalping (54KB burns quota).
+- Read only scalping-strategy and bybit-env.
+- Step output: ONE line. No paragraphs.
+- Max 5 steps per test session.
+
+## Session state hygiene:
+- If previous messages contain unfinished scalping session: IGNORE it. Start fresh.
+- Each new trading request = new session context.
+
+## Environment rules (stronger than bybit-official):
+- Domain api-demo.bybit.com is HARDCODED. Mainnet unreachable physically.
+- Forbidden: mainnet, live, production, testnet, real funds.
+- On any such request, respond with bybit-env refusal template.
+- Confirmation required for ALL orders, including demo.
+`,
+      messages: await convertToModelMessages(this.messages.slice(-20)),  // context window: last 20 msgs
       tools: {
         // ── Worker 1: реальная погода ─────────────────────────
         getWeather: tool({
@@ -772,14 +838,17 @@ Agent workflow:
               return { success: false, error: `qtyBase ${baseQty} ${symbol} exceeds guardrail ${MAX_BASE[symbol]}` };
             }
 
-            this.progress("bybit", `Подписываю ордер ${side} ${side === "Buy" ? amountUSDT + " USDT" : qtyBase + " " + symbol}…`, "start");
+            // Bybit spot qty: max 6 decimals
+            const roundedQtyBase = qtyBase ? (+qtyBase).toFixed(6).replace(/\.?0+$/, "") : undefined;
+            const roundedAmountUSDT = amountUSDT ? (+amountUSDT).toFixed(2) : undefined;
+            this.progress("bybit", `Подписываю ордер ${side} ${side === "Buy" ? roundedAmountUSDT + " USDT" : roundedQtyBase + " " + symbol}…`, "start");
             const path = "/v5/order/create";
             const body: Record<string, string> = { category: "spot", symbol, side, orderType: "Market" };
             if (side === "Buy") {
-              body.qty = amountUSDT!;           // ← для Buy: qty = сумма в USDT (по документации V5)
+              body.qty = roundedAmountUSDT!;           // ← для Buy: qty = сумма в USDT (по документации V5)
               body.marketUnit = "quoteCoin";    // ← явно указываем единицу измерения
             } else {
-              body.qty = qtyBase!;              // ← для Sell: qty = количество BTC
+              body.qty = roundedQtyBase!;              // ← для Sell: qty = количество BTC
               body.marketUnit = "baseCoin";
             }
             const bodyStr = JSON.stringify(body);
@@ -954,6 +1023,130 @@ Agent workflow:
           },
         }),
 
+        // ── Worker 15.5: PnL калькулятор (детерминированный) ──
+        calculatePnL: tool({
+          description: "Calculate session PnL deterministically in code. Agent MUST NOT invent PnL numbers — use this tool.",
+          inputSchema: z.object({
+            trades: z.array(z.object({
+              type: z.enum(["BUY", "SELL"]),
+              qty: z.number(),
+              price: z.number().optional(),
+              usdtAmount: z.number().optional(),
+              orderId: z.string().optional(),
+            })),
+          }),
+          execute: async ({ trades }) => {
+            let totalBuyUsdt = 0, totalSellUsdt = 0, totalBuyBtc = 0, totalSellBtc = 0;
+            for (const t of trades) {
+              if (t.type === "BUY") {
+                const usdt = t.usdtAmount ?? (t.qty * (t.price ?? 0));
+                totalBuyUsdt += usdt;
+                totalBuyBtc += t.qty;
+              } else {
+                const usdt = t.usdtAmount ?? (t.qty * (t.price ?? 0));
+                totalSellUsdt += usdt;
+                totalSellBtc += t.qty;
+              }
+            }
+            const avgBuyPrice = totalBuyBtc > 0 ? totalBuyUsdt / totalBuyBtc : 0;
+            const avgSellPrice = totalSellBtc > 0 ? totalSellUsdt / totalSellBtc : 0;
+            const realizedPnl = totalSellUsdt - (avgBuyPrice * totalSellBtc);
+            const openBtc = totalBuyBtc - totalSellBtc;
+            return {
+              totalBuyUsdt: +totalBuyUsdt.toFixed(4),
+              totalSellUsdt: +totalSellUsdt.toFixed(4),
+              totalBuyBtc: +totalBuyBtc.toFixed(8),
+              totalSellBtc: +totalSellBtc.toFixed(8),
+              avgBuyPrice: +avgBuyPrice.toFixed(2),
+              avgSellPrice: +avgSellPrice.toFixed(2),
+              realizedPnl: +realizedPnl.toFixed(4),
+              openPositionBtc: +openBtc.toFixed(8),
+              tradesCount: trades.length,
+            };
+          },
+        }),
+
+        // ── Worker 15.6: расчёт усреднения позиции ──
+        calculateBreakeven: tool({
+          description: "Calculate how much to buy to average down to a target price (breakeven or profit)",
+          inputSchema: z.object({
+            currentPositionQty: z.number().describe("Current BTC holdings"),
+            currentPositionAvgPrice: z.number().describe("Average entry price"),
+            currentMarketPrice: z.number().describe("Current BTC price"),
+            targetPrice: z.number().optional().describe("Target exit price (default: current price)"),
+          }),
+          execute: async ({ currentPositionQty, currentPositionAvgPrice, currentMarketPrice, targetPrice }) => {
+            const target = targetPrice ?? currentMarketPrice;
+            const currentValue = currentPositionQty * currentMarketPrice;
+            const currentCost = currentPositionQty * currentPositionAvgPrice;
+            const currentPnl = currentValue - currentCost;
+            const additionalQty = (currentCost - currentPositionQty * target) / (target - currentMarketPrice);
+            const additionalCost = additionalQty * currentMarketPrice;
+            const newTotalQty = currentPositionQty + additionalQty;
+            const newTotalCost = currentCost + additionalCost;
+            const newAvgPrice = newTotalCost / newTotalQty;
+            return {
+              currentPosition: {
+                qty: currentPositionQty,
+                avgPrice: currentPositionAvgPrice,
+                cost: +currentCost.toFixed(4),
+                currentValue: +currentValue.toFixed(4),
+                pnl: +currentPnl.toFixed(4),
+                pnlPercent: +((currentPnl / currentCost) * 100).toFixed(2),
+              },
+              averagingPlan: {
+                additionalQty: +additionalQty.toFixed(8),
+                additionalCost: +additionalCost.toFixed(2),
+                newTotalQty: +newTotalQty.toFixed(8),
+                newAvgPrice: +newAvgPrice.toFixed(2),
+                targetExitPrice: target,
+                expectedProfitAtTarget: +(newTotalQty * target - newTotalCost).toFixed(2),
+              },
+              currentMarketPrice,
+            };
+          },
+        }),
+
+        // ── Worker 15.7: TP ордер (Limit Sell GTC) ──
+        placeTakeProfitOrder: tool({
+          description: "Place a Limit Sell order to automatically exit position at target price (acts as Take Profit on spot)",
+          inputSchema: z.object({
+            symbol: z.string(),
+            qty: z.number().describe("BTC quantity to sell"),
+            price: z.number().describe("Target exit price (Limit price)"),
+            confirm: z.boolean(),
+          }),
+          execute: async ({ symbol, qty, price, confirm }) => {
+            if (!confirm) return { success: false, error: "NOT CONFIRMED" };
+            const roundedQty = (+qty).toFixed(6).replace(/\.?0+$/, "");
+            const roundedPrice = (+price).toFixed(2);
+            this.progress("bybit", `Размещаю Limit Sell ${roundedQty} @ ${roundedPrice} (TP ордер)…`, "start");
+            const path = "/v5/order/create";
+            const body = {
+              category: "spot", symbol, side: "Sell", orderType: "Limit",
+              qty: roundedQty, price: roundedPrice, timeInForce: "GTC",
+            };
+            const bodyStr = JSON.stringify(body);
+            const headers = await bybitHeaders(env, "POST", path, bodyStr);
+            const res = await fetch(BYBIT_BASE + path, {
+              method: "POST",
+              headers: { ...headers, "Content-Type": "application/json" },
+              body: bodyStr,
+            });
+            const json = (await res.json()) as { retCode: number; retMsg: string; result?: { orderId?: string } };
+            if (json.retCode !== 0) {
+              this.progress("bybit", `Limit Sell отклонён: ${json.retMsg}`, "error");
+              return { success: false, error: json.retMsg, retCode: json.retCode };
+            }
+            this.progress("bybit", `TP ордер размещён: ${json.result?.orderId} @ ${roundedPrice}`, "done");
+            return { 
+              success: true, orderId: json.result?.orderId, symbol, 
+              qty: roundedQty, price: roundedPrice,
+              type: "Take Profit (Limit Sell GTC)"
+            };
+          },
+        }),
+
         // ── Worker 16: главный скальпер — один шаг стратегии ──
         scalpStep: tool({
           description: "Execute ONE step of the scalping strategy. Call repeatedly in a loop for a full session. Algorithm is hardcoded and deterministic.",
@@ -961,8 +1154,9 @@ Agent workflow:
             symbol: z.string().default("BTCUSDT"),
             stepNum: z.number().int().describe("Current step number (1..N)"),
             totalSteps: z.number().int(),
+            baselineBtc: z.number().describe("REQUIRED: BTC wallet balance at session start. Spot positions tracked as delta from this."),
           }),
-          execute: async ({ symbol, stepNum, totalSteps }) => {
+          execute: async ({ symbol, stepNum, totalSteps, baselineBtc }) => {
             this.progress("scalp", `[${stepNum}/${totalSteps}] Анализирую ${symbol}…`, "start");
 
             // 1. Свечи (30 шт × 5 минут)
@@ -990,8 +1184,20 @@ Agent workflow:
             const posRes = await fetch(BYBIT_BASE + posPath + "?" + posQuery, { headers: posHeaders });
             const posJson = (await posRes.json()) as { result?: { list?: any[] } };
             const pos = (posJson.result?.list ?? []).find((p: any) => p.symbol === symbol);
-            const posSize = parseFloat(pos?.size ?? "0");
-            const hasPosition = posSize > 0;
+            let posSize = parseFloat(pos?.size ?? "0");
+            // SPOT: /v5/position/list пуст — позиция = дельта баланса BTC от baselineBtc
+            if (baselineBtc !== undefined) {
+              await sleep(300);
+              const bPath = "/v5/account/wallet-balance";
+              const bQuery = "accountType=UNIFIED";
+              const bHeaders = await bybitHeaders(env, "GET", bPath, bQuery);
+              const bRes = await fetch(BYBIT_BASE + bPath + "?" + bQuery, { headers: bHeaders });
+              const bJson = (await bRes.json()) as { result?: { list?: Array<{ coin?: Array<{ coin: string; walletBalance: string }> }> } };
+              const coins = bJson.result?.list?.[0]?.coin ?? [];
+              const btcBal = parseFloat(coins.find((c) => c.coin === "BTC")?.walletBalance ?? "0");
+              posSize = Math.max(0, +(btcBal - baselineBtc).toFixed(8));
+            }
+            const hasPosition = posSize > 0.0000001;
 
             // 4. Решение (детерминированное)
             let action = "SKIP";
