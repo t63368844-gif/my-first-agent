@@ -869,6 +869,38 @@ Agent workflow:
               };
             }
             this.progress("bybit", `Ордер исполнен: ${json.result?.orderId}`, "done");
+            // Обновляем position ledger в KV (детерминированный учёт)
+            try {
+              await sleep(300);
+              const hPath = "/v5/order/history";
+              const hQuery = `category=spot&symbol=${symbol}&limit=1`;
+              const hHeaders = await bybitHeaders(env, "GET", hPath, hQuery);
+              const hRes = await fetch(BYBIT_BASE + hPath + "?" + hQuery, { headers: hHeaders });
+              const hJson = (await hRes.json()) as { result?: { list?: Array<{ avgPrice?: string; cumExecQty?: string }> } };
+              const last = hJson.result?.list?.[0];
+              const execPrice = parseFloat(last?.avgPrice ?? "0");
+              const execQty = parseFloat(last?.cumExecQty ?? "0");
+              if (execPrice > 0 && execQty > 0) {
+                const raw = await env.SKILLS.get("trading-position");
+                const ledger = raw ? (JSON.parse(raw) as { qty: number; avgPrice: number; realizedPnl: number }) : { qty: 0, avgPrice: 0, realizedPnl: 0 };
+                if (side === "Buy") {
+                  const newQty = ledger.qty + execQty;
+                  ledger.avgPrice = newQty > 0 ? (ledger.qty * ledger.avgPrice + execQty * execPrice) / newQty : execPrice;
+                  ledger.qty = newQty;
+                } else {
+                  const closed = Math.min(ledger.qty, execQty);
+                  ledger.realizedPnl += closed * (execPrice - ledger.avgPrice);
+                  ledger.qty = Math.max(0, ledger.qty - execQty);
+                  if (ledger.qty === 0) ledger.avgPrice = 0;
+                }
+                (ledger as any).symbol = symbol;
+                (ledger as any).updatedAt = new Date().toISOString().slice(0, 10);
+                await env.SKILLS.put("trading-position", JSON.stringify(ledger));
+                this.progress("bybit", `Ledger: qty=${ledger.qty.toFixed(8)} avg=${ledger.avgPrice.toFixed(2)} realized=${ledger.realizedPnl.toFixed(2)}`, "done");
+              }
+            } catch (e) {
+              this.progress("bybit", "Ledger update skipped: " + (e instanceof Error ? e.message : String(e)), "error");
+            }
             return { success: true, orderId: json.result?.orderId, symbol, side, executed: side === "Buy" ? `${amountUSDT} USDT` : `${qtyBase} ${symbol}` };
           },
         }),
