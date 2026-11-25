@@ -1150,6 +1150,12 @@ Agent workflow:
           }),
           execute: async ({ symbol, qty, price, confirm }) => {
             if (!confirm) return { success: false, error: "NOT CONFIRMED" };
+            // Защита от дубликатов: сначала отменяем все открытые ордера символа
+            const cPath = "/v5/order/cancel-all";
+            const cBody = JSON.stringify({ category: "spot", symbol });
+            const cHeaders = await bybitHeaders(env, "POST", cPath, cBody);
+            await fetch(BYBIT_BASE + cPath, { method: "POST", headers: { ...cHeaders, "Content-Type": "application/json" }, body: cBody }).catch(() => null);
+            await sleep(300);
             const roundedQty = (+qty).toFixed(6).replace(/\.?0+$/, "");
             const roundedPrice = (+price).toFixed(2);
             this.progress("bybit", `Размещаю Limit Sell ${roundedQty} @ ${roundedPrice} (TP ордер)…`, "start");
@@ -1171,6 +1177,14 @@ Agent workflow:
               return { success: false, error: json.retMsg, retCode: json.retCode };
             }
             this.progress("bybit", `TP ордер размещён: ${json.result?.orderId} @ ${roundedPrice}`, "done");
+            try {
+              const raw = await env.SKILLS.get("trading-position");
+              const ledger = raw ? JSON.parse(raw) : {};
+              ledger.openTpOrderId = json.result?.orderId;
+              ledger.openTpPrice = +roundedPrice;
+              ledger.openTpQty = +roundedQty;
+              await env.SKILLS.put("trading-position", JSON.stringify(ledger));
+            } catch {}
             return { 
               success: true, orderId: json.result?.orderId, symbol, 
               qty: roundedQty, price: roundedPrice,

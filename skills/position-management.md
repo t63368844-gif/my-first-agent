@@ -33,3 +33,12 @@ Limit-ордер может не исполниться сразу. Перед �
 - Сумма PnL всех закрытых сделок
 - Win rate = (wins / total) × 100%
 - Max drawdown (максимальный убыток за сессию)
+
+
+## Reconciliation rule (CRITICAL)
+- Position qty is DEFINED as: currentBTC - baselineBtc. Nothing else.
+- At session start compare ledger.qty with (balance - baseline):
+  if mismatch -> overwrite ledger.qty, warn user, do NOT trust stale ledger.
+- NEVER check "is TP open?" via order history (demo history shows closed only).
+  Trust ledger.openTpOrderId; if a new TP is needed, placeTakeProfitOrder
+  cancels old orders first (built-in).
