@@ -275,6 +275,85 @@ function calcRSI(closes: number[], period: number): number {
 
 function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
 
+function seriesEMA(c: number[], p: number): number[] {
+  const k = 2 / (p + 1); const out = [c[0]];
+  for (let i = 1; i < c.length; i++) out.push(c[i] * k + out[i - 1] * (1 - k));
+  return out;
+}
+function seriesRSI(c: number[], p: number): number[] {
+  const out = new Array(c.length).fill(50);
+  let g = 0, l = 0;
+  for (let i = 1; i < c.length; i++) {
+    const ch = c[i] - c[i - 1], up = ch > 0 ? ch : 0, dn = ch < 0 ? -ch : 0;
+    if (i <= p) { g += up; l += dn; if (i === p) { g /= p; l /= p; out[i] = l === 0 ? 100 : 100 - 100 / (1 + g / l); } }
+    else { g = (g * (p - 1) + up) / p; l = (l * (p - 1) + dn) / p; out[i] = l === 0 ? 100 : 100 - 100 / (1 + g / l); }
+  }
+  return out;
+}
+function seriesROC(c: number[], p: number): number[] {
+  return c.map((v, i) => i >= p && c[i - p] ? ((v - c[i - p]) / c[i - p]) * 100 : 0);
+}
+function seriesADX(h: number[], l: number[], c: number[], p: number): number[] {
+  const out = new Array(c.length).fill(0);
+  const tr: number[] = [0], pdm: number[] = [0], mdm: number[] = [0];
+  for (let i = 1; i < c.length; i++) {
+    tr.push(Math.max(h[i] - l[i], Math.abs(h[i] - c[i - 1]), Math.abs(l[i] - c[i - 1])));
+    const up = h[i] - h[i - 1], dn = l[i - 1] - l[i];
+    pdm.push(up > dn && up > 0 ? up : 0);
+    mdm.push(dn > up && dn > 0 ? dn : 0);
+  }
+  let trS = 0, pS = 0, mS = 0;
+  const dx: number[] = [];
+  for (let i = 1; i < c.length; i++) {
+    if (i <= p) { trS += tr[i]; pS += pdm[i]; mS += mdm[i]; }
+    else { trS = trS - trS / p + tr[i]; pS = pS - pS / p + pdm[i]; mS = mS - mS / p + mdm[i]; }
+    if (i >= p) {
+      const pDI = trS ? 100 * pS / trS : 0, mDI = trS ? 100 * mS / trS : 0;
+      const sum = pDI + mDI;
+      dx.push(sum ? 100 * Math.abs(pDI - mDI) / sum : 0);
+      if (dx.length === p) out[i] = dx.reduce((a, b) => a + b, 0) / p;
+      else if (dx.length > p) out[i] = (out[i - 1] * (p - 1) + dx[dx.length - 1]) / p;
+    }
+  }
+  return out;
+}
+
+function calcROC(closes: number[], period: number): number {
+  if (closes.length <= period) return 0;
+  const prev = closes[closes.length - 1 - period];
+  if (!prev) return 0;
+  return ((closes[closes.length - 1] - prev) / prev) * 100;
+}
+
+function calcADX(highs: number[], lows: number[], closes: number[], period: number): number {
+  const len = closes.length;
+  if (len < period * 2 + 1) return 0;
+  const tr: number[] = [], pdm: number[] = [], mdm: number[] = [];
+  for (let i = 1; i < len; i++) {
+    tr.push(Math.max(highs[i] - lows[i], Math.abs(highs[i] - closes[i - 1]), Math.abs(lows[i] - closes[i - 1])));
+    const up = highs[i] - highs[i - 1], dn = lows[i - 1] - lows[i];
+    pdm.push(up > dn && up > 0 ? up : 0);
+    mdm.push(dn > up && dn > 0 ? dn : 0);
+  }
+  let trS = tr.slice(0, period).reduce((a, b) => a + b, 0);
+  let pS = pdm.slice(0, period).reduce((a, b) => a + b, 0);
+  let mS = mdm.slice(0, period).reduce((a, b) => a + b, 0);
+  const dx: number[] = [];
+  for (let i = period; i < tr.length; i++) {
+    trS = trS - trS / period + tr[i];
+    pS = pS - pS / period + pdm[i];
+    mS = mS - mS / period + mdm[i];
+    const pDI = trS ? (100 * pS) / trS : 0;
+    const mDI = trS ? (100 * mS) / trS : 0;
+    const sum = pDI + mDI;
+    dx.push(sum ? (100 * Math.abs(pDI - mDI)) / sum : 0);
+  }
+  if (dx.length < period) return 0;
+  let adx = dx.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  for (let i = period; i < dx.length; i++) adx = (adx * (period - 1) + dx[i]) / period;
+  return adx;
+}
+
 export class ChatAgent extends AIChatAgent<Env> {
   progress(step: string, message: string, status: "start" | "done" | "error" = "start") {
     const payload = JSON.stringify({ type: "progress", step, message, status, ts: Date.now() });
@@ -415,6 +494,14 @@ Agent workflow:
 - Show user ONLY the numbers from calculatePnL output.
 - If calculatePnL returns negative realizedPnl — report loss honestly.
 - Violation of this rule is a truthfulness breach.
+
+## Grid mode (unified engine):
+- Read grid-strategy skill FIRST when user asks for grid/сетка.
+- Call gridStep with mode params and confirm:true; between steps waitSeconds(60).
+- gridStep executes orders itself; DO NOT re-decide, DO NOT place orders manually.
+- Report ONE line per step from gridStep output; final summary from grid-state.
+- For venue=linear: call setLinearLeverage(3) + switchIsolatedMargin(3) ONCE before first grid.
+- Max 10 steps per session; archive lesson after CLOSE or session end.
 
 ## Scalping mode:
 - User: "run scalping BTC for N steps" — call scalpStep N times.
@@ -1002,7 +1089,7 @@ Agent workflow:
         // ── Worker 13.5: пауза между шагами ──
         waitSeconds: tool({
           description: "Wait N seconds between scalping steps (max 30s).",
-          inputSchema: z.object({ seconds: z.number().int().min(1).max(30) }),
+          inputSchema: z.object({ seconds: z.number().int().min(1).max(300) }),
           execute: async ({ seconds }) => {
             await sleep(seconds * 1000);
             return { waited: seconds };
@@ -1190,6 +1277,336 @@ Agent workflow:
               qty: roundedQty, price: roundedPrice,
               type: "Take Profit (Limit Sell GTC)"
             };
+          },
+        }),
+
+        // ── Worker 16.4: бэктест DCA-сетки на истории (чистый код) ──
+        backtestGrid: tool({
+          description: "Backtest the DCA grid rules on historical 15m klines. Returns cycles, win rate, net PnL after fees, max drawdown. Zero LLM math.",
+          inputSchema: z.object({
+            symbol: z.string().default("BTCUSDT"),
+            days: z.number().int().min(1).max(10).default(7),
+            capital: z.number().default(1000),
+            tpPct: z.number().default(1.5),
+            slPct: z.number().default(5),
+            direction: z.enum(["long", "short"]).default("long"),
+            regime: z.boolean().default(true),
+            equalWeights: z.boolean().default(false),
+          }),
+          execute: async ({ symbol, days, capital, tpPct, slPct, direction, regime, equalWeights }) => {
+            const res = await fetch(`${BYBIT_BASE}/v5/market/kline?category=spot&symbol=${symbol}&interval=15&limit=1000`);
+            const j = (await res.json()) as { result?: { list?: string[][] } };
+            const rows = (j.result?.list ?? []).slice().reverse();
+            const need = days * 96;
+            const o = rows.map((r) => +r[1]), h = rows.map((r) => +r[2]), l = rows.map((r) => +r[3]), c = rows.map((r) => +r[4]);
+            if (c.length < need + 60) return { error: "not enough history", candles: c.length, need: need + 60 };
+            const rsi = seriesRSI(c, 14), adx = seriesADX(h, l, c, 14), roc = seriesROC(c, 12);
+            const ema200 = seriesEMA(c, 200);
+            const isLong = direction === "long";
+            const OFF = [0, 2, 4, 7], VOL = equalWeights ? [0.25, 0.25, 0.25, 0.25] : [0.05, 0.1, 0.2, 0.65];
+            const cycles: any[] = [];
+            let state = "idle", doses: any[] = [], avg = 0, qty = 0, entryIdx = 0;
+            let equity = 0, peak = 0, maxDD = 0;
+            for (let i = 60; i < c.length; i++) {
+              if (state === "idle") {
+                const stab = isLong ? (c[i] > o[i] && c[i - 1] <= o[i - 1] && rsi[i] > rsi[i - 1]) : (c[i] < o[i] && c[i - 1] >= o[i - 1] && rsi[i] < rsi[i - 1]);
+                const regOk = !regime || (isLong ? c[i] > ema200[i] : c[i] < ema200[i]);
+                if (stab && adx[i] <= 30 && regOk) {
+                  const entry = c[i];
+                  doses = OFF.map((off, k) => ({ level: entry * (1 + (isLong ? -off : off) / 100), usd: capital * VOL[k], filled: k === 0, cancelled: false, qty: k === 0 ? (capital * VOL[0]) / entry : 0 }));
+                  qty = doses[0].qty; avg = entry; state = "pos"; entryIdx = i;
+                }
+              } else {
+                for (const d of doses) if (!d.filled && !d.cancelled && (isLong ? l[i] <= d.level : h[i] >= d.level)) { d.filled = true; d.qty = d.usd / d.level; }
+                const filled = doses.filter((d) => d.filled);
+                qty = filled.reduce((a, d) => a + d.qty, 0);
+                avg = qty > 0 ? filled.reduce((a, d) => a + d.qty * d.level, 0) / qty : 0;
+                const filterOk = adx[i] <= 30 && (isLong ? roc[i] < 0 : roc[i] > 0);
+                for (const d of doses) if (!d.filled) d.cancelled = !filterOk;
+                const tp = avg * (1 + (isLong ? tpPct : -tpPct) / 100), sl = avg * (1 + (isLong ? -slPct : slPct) / 100);
+                let exit: number | null = null, reason = "";
+                if (isLong ? l[i] <= sl : h[i] >= sl) { exit = sl; reason = "SL"; }
+                else if (isLong ? h[i] >= tp : l[i] <= tp) { exit = tp; reason = "TP"; }
+                else if (adx[i] > 35) { exit = c[i]; reason = "ADX"; }
+                else if (i - entryIdx > 96) { exit = c[i]; reason = "TIME"; }
+                if (exit !== null && qty > 0) {
+                  const gross = (isLong ? exit - avg : avg - exit) * qty;
+                  const fees = (filled.reduce((a, d) => a + d.usd, 0) + exit * qty) * 0.001;
+                  const net = gross - fees;
+                  cycles.push({ entryIdx, exitIdx: i, doses: filled.length, avg: +avg.toFixed(2), exit: +exit.toFixed(2), gross: +gross.toFixed(2), fees: +fees.toFixed(2), net: +net.toFixed(2), reason });
+                  equity += net; peak = Math.max(peak, equity); maxDD = Math.max(maxDD, peak - equity);
+                  state = "idle";
+                }
+              }
+            }
+            const wins = cycles.filter((x) => x.net > 0), losses = cycles.filter((x) => x.net <= 0);
+            const sumW = wins.reduce((a, x) => a + x.net, 0), sumL = losses.reduce((a, x) => a + x.net, 0);
+            const summary = {
+              symbol, days, direction, regime, equalWeights, candles: c.length, cycles: cycles.length,
+              wins: wins.length, losses: losses.length,
+              winRate: cycles.length ? +((wins.length / cycles.length) * 100).toFixed(1) : 0,
+              grossPnl: +cycles.reduce((a, x) => a + x.gross, 0).toFixed(2),
+              fees: +cycles.reduce((a, x) => a + x.fees, 0).toFixed(2),
+              netPnl: +equity.toFixed(2),
+              profitFactor: sumL !== 0 ? +(sumW / Math.abs(sumL)).toFixed(2) : null,
+              maxDrawdown: +maxDD.toFixed(2),
+              avgCycleNet: cycles.length ? +(equity / cycles.length).toFixed(2) : 0,
+              best: cycles.length ? Math.max(...cycles.map((x) => x.net)) : 0,
+              worst: cycles.length ? Math.min(...cycles.map((x) => x.net)) : 0,
+              exitReasons: cycles.reduce((m: any, x) => { m[x.reason] = (m[x.reason] || 0) + 1; return m; }, {}),
+              note: "fees 0.1%/side included; slippage not modeled; SL-first on same candle",
+              sample: cycles.slice(-5),
+            };
+            await env.SKILLS.put(`backtest-${symbol}-${days}d-${direction}${regime ? "-reg" : ""}${equalWeights ? "-eq" : ""}`, JSON.stringify(summary));
+            this.progress("backtest", `${symbol} ${days}d: cycles=${summary.cycles} winRate=${summary.winRate}% net=${summary.netPnl} maxDD=${summary.maxDrawdown}`, "done");
+            return summary;
+          },
+        }),
+
+        // ── Worker 16.5: сканер рынка (выбор монеты по моментуму) ──
+        scanMarket: tool({
+          description: "Scan spot tickers for a symbol list, rank by 24h change. Use to pick a coin with positive momentum.",
+          inputSchema: z.object({ symbols: z.array(z.string()).default(["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","DOGEUSDT","ADAUSDT","LINKUSDT","AVAXUSDT"]) }),
+          execute: async ({ symbols }) => {
+            const res = await fetch(`${BYBIT_BASE}/v5/market/tickers?category=spot`);
+            const j = (await res.json()) as { result?: { list?: any[] } };
+            const all = j.result?.list ?? [];
+            const rows = symbols.map((sym) => {
+              const t = all.find((x: any) => x.symbol === sym);
+              return t ? { symbol: sym, last: +t.lastPrice, change24h: +(t.price24hPcnt * 100).toFixed(2), turnover24h: +t.turnover24h } : null;
+            }).filter(Boolean).sort((a: any, b: any) => b.change24h - a.change24h);
+            this.progress("scan", `Лидеры: ${rows.slice(0,3).map((r: any) => `${r.symbol} ${r.change24h}%`).join(", ")}`, "done");
+            return { ranked: rows };
+          },
+        }),
+
+        // ── Worker 17: linear-адаптер (перпы) ──
+        setLinearLeverage: tool({
+          description: "Set leverage for a linear perpetual symbol (once per symbol).",
+          inputSchema: z.object({ symbol: z.string(), leverage: z.number().int().min(1).max(10) }),
+          execute: async ({ symbol, leverage }) => {
+            const path = "/v5/position/set-leverage";
+            const bodyStr = JSON.stringify({ category: "linear", symbol, buyLeverage: String(leverage), sellLeverage: String(leverage) });
+            const headers = await bybitHeaders(env, "POST", path, bodyStr);
+            const res = await fetch(BYBIT_BASE + path, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: bodyStr });
+            const json = (await res.json()) as { retCode: number; retMsg: string };
+            this.progress("grid", `Leverage ${symbol} = ${leverage}x: ${json.retMsg}`, json.retCode === 0 || json.retCode === 110043 ? "done" : "error");
+            return { retCode: json.retCode, retMsg: json.retMsg };
+          },
+        }),
+
+        switchIsolatedMargin: tool({
+          description: "Switch a linear symbol to isolated margin (once per symbol).",
+          inputSchema: z.object({ symbol: z.string(), leverage: z.number().int() }),
+          execute: async ({ symbol, leverage }) => {
+            const path = "/v5/account/switch-isolated";
+            const bodyStr = JSON.stringify({ category: "linear", symbol, tradeMode: 1, buyLeverage: String(leverage), sellLeverage: String(leverage) });
+            const headers = await bybitHeaders(env, "POST", path, bodyStr);
+            const res = await fetch(BYBIT_BASE + path, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: bodyStr });
+            const json = (await res.json()) as { retCode: number; retMsg: string };
+            this.progress("grid", `Isolated margin ${symbol}: ${json.retMsg}`, json.retCode === 0 ? "done" : "error");
+            return { retCode: json.retCode, retMsg: json.retMsg };
+          },
+        }),
+
+        getLinearPosition: tool({
+          description: "Get real exchange position for a linear symbol (side, size, avgPrice, liqPrice, unrealisedPnl).",
+          inputSchema: z.object({ symbol: z.string() }),
+          execute: async ({ symbol }) => {
+            const path = "/v5/position/list";
+            const query = `category=linear&symbol=${symbol}`;
+            const headers = await bybitHeaders(env, "GET", path, query);
+            const res = await fetch(BYBIT_BASE + path + "?" + query, { headers });
+            const json = (await res.json()) as { retCode: number; result?: { list?: any[] } };
+            const pos = (json.result?.list ?? []).map((p: any) => ({ side: p.side, size: p.size, avgPrice: p.avgPrice, liqPrice: p.liqPrice, unrealisedPnl: p.unrealisedPnl, positionIdx: p.positionIdx }));
+            return { retCode: json.retCode, positions: pos };
+          },
+        }),
+
+        getClosedPnl: tool({
+          description: "Get realized closed PnL for a linear symbol from the exchange.",
+          inputSchema: z.object({ symbol: z.string(), limit: z.number().int().default(10) }),
+          execute: async ({ symbol, limit }) => {
+            const path = "/v5/position/closed-pnl";
+            const query = `category=linear&symbol=${symbol}&limit=${limit}`;
+            const headers = await bybitHeaders(env, "GET", path, query);
+            const res = await fetch(BYBIT_BASE + path + "?" + query, { headers });
+            const json = (await res.json()) as { retCode: number; result?: { list?: any[] } };
+            const rows = (json.result?.list ?? []).map((r: any) => ({ orderId: r.orderId, side: r.side, qty: r.qty, avgEntryPrice: r.avgEntryPrice, avgExitPrice: r.avgExitPrice, closedPnl: r.closedPnl, updatedTime: r.updatedTime }));
+            return { retCode: json.retCode, closed: rows };
+          },
+        }),
+
+        // ── Worker 18: единый grid-движок (все 4 режима, математика в коде) ──
+        gridStep: tool({
+          description: "One deterministic step of the unified grid engine. Modes: venue spot|linear x direction long|short x addDirection down|up. Executes orders itself; agent only reports.",
+          inputSchema: z.object({
+            symbol: z.string().default("BTCUSDT"),
+            venue: z.enum(["spot", "linear"]).default("spot"),
+            direction: z.enum(["long", "short"]).default("long"),
+            addDirection: z.enum(["down", "up"]).default("down"),
+            stepNum: z.number().int(),
+            totalSteps: z.number().int(),
+            confirm: z.boolean(),
+          }),
+          execute: async ({ symbol, venue, direction, addDirection, stepNum, totalSteps, confirm }) => {
+            if (!confirm) return { error: "NOT CONFIRMED" };
+            const cat = venue === "linear" ? "linear" : "spot";
+            const kRes = await fetch(`${BYBIT_BASE}/v5/market/kline?category=${cat}&symbol=${symbol}&interval=15&limit=80`);
+            const kJson = (await kRes.json()) as { result?: { list?: string[][] } };
+            const rows = (kJson.result?.list ?? []).slice().reverse();
+            if (rows.length < 40) return { step: stepNum, action: "HOLD", reason: "not enough klines" };
+            const opens = rows.map((r) => +r[1]), highs = rows.map((r) => +r[2]), lows = rows.map((r) => +r[3]), closes = rows.map((r) => +r[4]), vols = rows.map((r) => +r[5]);
+            const rsi = calcRSI(closes, 14), adx = calcADX(highs, lows, closes, 14), roc = calcROC(closes, 12), ema50 = calcEMA(closes, 50);
+            const volMA = vols.slice(-21, -1).reduce((a, b) => a + b, 0) / 20;
+            const green = closes[closes.length - 1] > opens[opens.length - 1];
+            const prevGreen = closes[closes.length - 2] > opens[opens.length - 2];
+            const rsiPrev = calcRSI(closes.slice(0, -1), 14);
+            await sleep(100);
+            const tRes = await fetch(`${BYBIT_BASE}/v5/market/tickers?category=${cat}&symbol=${symbol}`);
+            const tJson = (await tRes.json()) as { result?: { list?: any[] } };
+            const t = tJson.result?.list?.[0] ?? {};
+            const mid = t.bid1Price && t.ask1Price ? (+t.bid1Price + +t.ask1Price) / 2 : +t.lastPrice;
+            const raw = await env.SKILLS.get("grid-state");
+            const st: any = raw ? JSON.parse(raw) : { status: "IDLE", doses: [], entry: 0, avg: 0, qty: 0, realized: 0, cooldownUntil: 0, armedAt: 0 };
+            if (st.status !== "IDLE" && st.status !== "CLOSED" && (st.venue !== venue || st.direction !== direction || st.addDirection !== addDirection)) {
+              return { step: stepNum, action: "HOLD", reason: "grid-state belongs to another mode; finish or reset it first" };
+            }
+            const OFF = [0, 2, 4, 7], VOL = [0.05, 0.1, 0.2, 0.65];
+            const total = venue === "linear" ? 1200 : 1000;
+            const sign = direction === "short" ? 1 : addDirection === "up" ? 1 : -1;
+            const tpPct = 1.5, slPct = 5, pullPct = 1;
+            const now = Date.now();
+            const iRes = await fetch(`${BYBIT_BASE}/v5/market/instruments-info?category=${cat}&symbol=${symbol}`);
+            const iJson = (await iRes.json()) as { result?: { list?: any[] } };
+            const tick = +(iJson.result?.list?.[0]?.priceFilter?.tickSize ?? (venue === "linear" ? "0.1" : "0.01"));
+            const tickDec = (String(tick).split(".")[1] || "").length;
+            const px = (v: number) => (Math.round(v / tick) * tick).toFixed(tickDec);
+            const qfmt = (v: number) => venue === "linear" ? String(Math.max(0.001, Math.floor(v * 1000) / 1000)) : String(+v.toFixed(6));
+            const placeLimit = async (side: string, qty: string, price: string) => {
+              if (cat === "spot" && side === "Sell") {
+                const bPath = "/v5/account/wallet-balance", bQuery = "accountType=UNIFIED";
+                const bH = await bybitHeaders(env, "GET", bPath, bQuery);
+                const bR = await fetch(BYBIT_BASE + bPath + "?" + bQuery, { headers: bH });
+                const bJ = (await bR.json()) as any;
+                const btc = +(bJ.result?.list?.[0]?.coin ?? []).find((c: any) => c.coin === "BTC")?.walletBalance ?? 0;
+                if (btc < +qty) return { retCode: -1, retMsg: "insufficient BTC inventory for spot short" };
+              }
+              const path = "/v5/order/create";
+              const body: any = { category: cat, symbol, side, orderType: "Limit", qty, price, timeInForce: "GTC" };
+              if (venue === "linear") body.positionIdx = 0;
+              const bodyStr = JSON.stringify(body);
+              const headers = await bybitHeaders(env, "POST", path, bodyStr);
+              const res = await fetch(BYBIT_BASE + path, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: bodyStr });
+              return (await res.json()) as { retCode: number; retMsg: string; result?: { orderId?: string } };
+            };
+            const cancelAll = async () => {
+              const path = "/v5/order/cancel-all";
+              const bodyStr = JSON.stringify({ category: cat, symbol });
+              const headers = await bybitHeaders(env, "POST", path, bodyStr);
+              await fetch(BYBIT_BASE + path, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: bodyStr }).catch(() => null);
+            };
+            const closeMarket = async (qty: number) => {
+              const path = "/v5/order/create";
+              const side = direction === "long" ? "Sell" : "Buy";
+              const body: any = { category: cat, symbol, side, orderType: "Market", qty: qfmt(qty) };
+              if (venue === "linear") { body.positionIdx = 0; body.reduceOnly = true; }
+              else if (side === "Buy") { body.marketUnit = "baseCoin"; }
+              const bodyStr = JSON.stringify(body);
+              const headers = await bybitHeaders(env, "POST", path, bodyStr);
+              const res = await fetch(BYBIT_BASE + path, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: bodyStr });
+              return (await res.json()) as { retCode: number; retMsg: string };
+            };
+            const hist = async () => {
+              const path = "/v5/order/history";
+              const query = `category=${cat}&symbol=${symbol}&limit=50`;
+              const headers = await bybitHeaders(env, "GET", path, query);
+              const res = await fetch(BYBIT_BASE + path + "?" + query, { headers });
+              const j = (await res.json()) as { result?: { list?: any[] } };
+              return j.result?.list ?? [];
+            };
+            let action = "HOLD", reason = "";
+            if (st.status === "COOLDOWN") {
+              if (now < st.cooldownUntil) reason = "cooldown after pull-up reset";
+              else st.status = "IDLE";
+            }
+            if (st.status === "CLOSED") { st.status = "IDLE"; st.doses = []; st.qty = 0; st.avg = 0; }
+            if (st.status === "IDLE") {
+              const signal = direction === "long"
+                ? (addDirection === "up" ? (green && roc > 0 && adx <= 30 && rsi < 75 && vols[vols.length - 1] >= volMA) : (green && !prevGreen && rsi > rsiPrev && adx <= 30))
+                : (rsi >= 60 && mid >= ema50 * 1.005 && adx <= 30 && vols[vols.length - 1] >= volMA);
+              if (signal) {
+                const doseUsd = total * VOL[0];
+                const side = direction === "long" ? "Buy" : "Sell";
+                st.doses = [];
+                let armOk = true, armMsg = "";
+                for (let k = 0; k < 4; k++) {
+                  const lvl = mid * (1 + (sign * OFF[k]) / 100);
+                  const usd = total * VOL[k];
+                  const j = await placeLimit(side, qfmt(usd / lvl), px(lvl));
+                  if (j.retCode === 0) st.doses.push({ n: k + 1, orderId: j.result?.orderId, price: lvl, qty: +qfmt(usd / lvl), usd, filled: false });
+                  else { armOk = false; armMsg = j.retMsg; break; }
+                  await sleep(300);
+                }
+                if (armOk && st.doses.length === 4) {
+                  st.status = "ARMED"; st.entry = mid; st.armedAt = now; st.venue = venue; st.direction = direction; st.addDirection = addDirection;
+                  action = "ARM_GRID"; reason = "full ladder placed: 5/10/20/65% at 0/2/4/7%";
+                } else { await cancelAll(); st.doses = []; reason = "arm failed: " + armMsg; }
+              } else reason = "no entry signal";
+            } else if (st.status === "ARMED" || st.status === "IN_POSITION") {
+              const hl = await hist();
+              for (const d of st.doses) {
+                const o = hl.find((x: any) => x.orderId === d.orderId);
+                if (o && o.orderStatus === "Filled") { d.filled = true; d.execPrice = +o.avgPrice; d.execQty = +o.cumExecQty; }
+              }
+              const filled = st.doses.filter((d: any) => d.filled);
+              st.qty = filled.reduce((a: number, d: any) => a + d.execQty, 0);
+              st.avg = st.qty > 0 ? filled.reduce((a: number, d: any) => a + d.execQty * d.execPrice, 0) / st.qty : 0;
+              if (st.status === "ARMED") {
+                if (filled.length === 0) {
+                  const movedProfit = direction === "long" ? mid <= st.entry * (1 - pullPct / 100) : mid >= st.entry * (1 + pullPct / 100);
+                  if (movedProfit) {
+                    await cancelAll();
+                    st.status = "COOLDOWN"; st.cooldownUntil = now + 45 * 60 * 1000; st.doses = [];
+                    action = "RESET_PULLUP"; reason = "price moved 1% toward profit, first order unfilled";
+                  } else reason = "waiting first fill";
+                } else { st.status = "IN_POSITION"; reason = "first dose filled"; }
+              }
+              if (st.status === "IN_POSITION") {
+                const tpHit = direction === "long" ? mid >= st.avg * (1 + tpPct / 100) : mid <= st.avg * (1 - tpPct / 100);
+                const slHit = direction === "long" ? mid <= st.avg * (1 - slPct / 100) : mid >= st.avg * (1 + slPct / 100);
+                const timeHit = now - st.armedAt > 24 * 3600 * 1000;
+                const adxRun = adx > 35;
+                if (tpHit || slHit || timeHit || adxRun) {
+                  await cancelAll();
+                  const j = await closeMarket(st.qty);
+                  const pnl = (direction === "long" ? 1 : -1) * (mid - st.avg) * st.qty;
+                  st.realized += pnl; st.status = "CLOSED";
+                  action = tpHit ? "CLOSE_TP" : slHit ? "CLOSE_SL" : timeHit ? "CLOSE_TIME" : "CLOSE_ADX";
+                  reason = `exit ${action}, pnl≈${pnl.toFixed(2)}, close retCode=${j.retCode}`;
+                } else {
+                  const filterOk = adx <= 30 && (sign > 0 ? roc > 0 : roc < 0);
+                  const unfilled = st.doses.filter((d: any) => !d.filled);
+                  if (!filterOk && unfilled.length > 0 && st.qty > 0) {
+                    await cancelAll();
+                    for (const d of unfilled) d.cancelledByFilter = true;
+                    action = "GUARD_CANCEL"; reason = "ROC/ADX breach: unfilled safety orders cancelled";
+                  } else if (filterOk && st.doses.some((d: any) => d.cancelledByFilter)) {
+                    const side = direction === "long" ? "Buy" : "Sell";
+                    for (const d of st.doses.filter((x: any) => x.cancelledByFilter)) {
+                      const j = await placeLimit(side, qfmt(d.usd / d.price), px(d.price));
+                      if (j.retCode === 0) { d.orderId = j.result?.orderId; d.cancelledByFilter = false; }
+                      await sleep(300);
+                    }
+                    action = "GUARD_RESTORE"; reason = "filter ok: safety orders restored";
+                  } else reason = filterOk ? "ladder live, managing exit" : "filter breach, waiting recovery";
+                }
+              }
+            }
+            st.updatedAt = new Date().toISOString();
+            await env.SKILLS.put("grid-state", JSON.stringify(st));
+            this.progress("grid", `[${stepNum}/${totalSteps}] ${st.status} ${action} mid=${mid.toFixed(1)} rsi=${rsi.toFixed(1)} adx=${adx.toFixed(1)} roc=${roc.toFixed(2)} qty=${st.qty.toFixed(6)}`, "done");
+            return { step: stepNum, status: st.status, action, reason, mid: +mid.toFixed(2), rsi: +rsi.toFixed(2), adx: +adx.toFixed(2), roc: +roc.toFixed(2), doses: st.doses.length, filled: st.doses.filter((d: any) => d.filled).length, qty: +st.qty.toFixed(8), avg: +st.avg.toFixed(2), realized: +st.realized.toFixed(4) };
           },
         }),
 
